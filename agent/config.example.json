@@ -1,0 +1,17 @@
+{
+  "devices": {
+    "sala": { "type": "roku", "ip": "192.168.1.50", "mac": "AA:BB:CC:DD:EE:FF" },
+    "lampara": {
+      "type": "http",
+      "ip": "192.168.1.60",
+      "acciones": {
+        "encender": { "method": "GET", "url": "http://192.168.1.60/cm?cmnd=Power%20On" },
+        "apagar": { "method": "GET", "url": "http://192.168.1.60/cm?cmnd=Power%20Off" }
+      }
+    }
+  },
+  "apps": {
+    "spotify": "spotify",
+    "chrome": "google-chrome"
+  }
+}

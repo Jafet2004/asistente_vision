@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Asistente de casa</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#12303b">
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;600;700&display=swap" rel="stylesheet">
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  :root { --bg:#e6ecee; --ink:#12303b; --panel:#f7f9f9; --line:#c5d1d5; --live:#e8912d; --off:#8a9ba2; }
+  html, body { height:100%; }
+  body { margin:0; background:var(--bg); color:var(--ink); font-family:'Schibsted Grotesk',system-ui,sans-serif; }
+  #app { height:100dvh; display:flex; flex-direction:column; max-width:44rem; margin:0 auto;
+         padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+  .pill { display:inline-flex; align-items:center; gap:.5rem; border:1px solid var(--line); background:var(--panel);
+          border-radius:999px; padding:.35rem .8rem; font-size:.85rem; }
+  .dot { width:.6rem; height:.6rem; border-radius:50%; background:var(--off); }
+  .live .dot { background:var(--live); box-shadow:0 0 0 4px rgba(232,145,45,.25); }
+  .msg { max-width:85%; padding:.65rem .9rem; border-radius:1rem; line-height:1.4; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .user { align-self:flex-end; background:var(--ink); color:#fff; border-bottom-right-radius:.25rem; }
+  .bot { align-self:flex-start; background:var(--panel); border:1px solid var(--line); border-bottom-left-radius:.25rem; }
+  .err { border-color:#c0452f; color:#8c2a18; }
+  .chip { font-size:.75rem; border:1px solid var(--line); border-radius:.5rem; padding:.1rem .45rem; margin:.4rem .3rem 0 0; display:inline-block; }
+  .chip.bad { border-color:#c0452f; color:#8c2a18; }
+  .btn { background:var(--ink); color:#fff; border-radius:999px; font-weight:600; }
+  #mic { width:4rem; height:4rem; flex:none; display:grid; place-items:center; }
+  #mic.on { box-shadow:0 0 0 6px var(--live); animation:pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { box-shadow:0 0 0 12px rgba(232,145,45,.25); } }
+  @media (prefers-reduced-motion:reduce) { #mic.on { animation:none; } }
+  input, textarea { background:var(--panel); border:1px solid var(--line); border-radius:1rem; padding:.7rem .9rem; width:100%; font:inherit; color:inherit; }
+  :focus-visible { outline:3px solid var(--live); outline-offset:2px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header class="flex items-center justify-between gap-2 px-4 pt-3 pb-2">
+    <div id="status" class="pill" role="status" aria-live="polite"><span class="dot"></span><span id="statusText">Conectando…</span></div>
+    <div class="flex items-center gap-2 text-sm">
+      <span id="stats" class="opacity-70"></span>
+      <button id="ttsBtn" class="pill" aria-pressed="true" title="Respuestas en voz alta">Voz: sí</button>
+    </div>
+  </header>
+
+  <main id="chat" class="flex-1 overflow-y-auto px-4 py-3 flex flex-col gap-3" aria-live="polite"></main>
+
+  <div id="empty" class="px-4 pb-2 text-sm hidden">
+    <p class="mb-2 opacity-75">Escribe o pulsa el micrófono. Por ejemplo:</p>
+    <button class="chip" data-s="¿Qué dispositivos hay en mi red wifi?">¿Qué dispositivos hay en mi red wifi?</button>
+    <button class="chip" data-s="Sube el volumen de la tele">Sube el volumen de la tele</button>
+    <button class="chip" data-s="¿Cómo está el uso de CPU y RAM de mi laptop?">¿Cómo está el uso de CPU y RAM?</button>
+  </div>
+
+  <footer class="flex items-end gap-2 px-4 pb-3 pt-2">
+    <textarea id="input" rows="1" placeholder="Escribe una orden" aria-label="Mensaje"></textarea>
+    <button id="send" class="btn px-5 h-12 flex-none">Enviar</button>
+    <button id="mic" class="btn" aria-label="Hablar" title="Hablar">
+      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+    </button>
+  </footer>
+</div>
+
+<div id="login" class="fixed inset-0 hidden items-center justify-center p-6" style="background:var(--bg)">
+  <div class="w-full max-w-sm">
+    <h1 class="text-2xl font-bold mb-1">Asistente de casa</h1>
+    <p class="mb-4 opacity-75">Introduce la contraseña de tu servidor para entrar.</p>
+    <input id="pw" type="password" autocomplete="current-password" placeholder="Contraseña" aria-label="Contraseña">
+    <p id="loginErr" class="text-sm mt-2 min-h-[1.25rem]" style="color:#8c2a18"></p>
+    <button id="loginBtn" class="btn w-full h-12 mt-2">Entrar</button>
+  </div>
+</div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const LANG = navigator.language && navigator.language.startsWith('es') ? navigator.language : 'es-ES';
+let token = localStorage.getItem('tk');
+let busy = false, tts = localStorage.getItem('tts') !== '0', ws, retry = 1000;
+let hist = []; try { hist = JSON.parse(localStorage.getItem('hist') || '[]'); } catch {}
+
+// ---------- chat ----------
+function add(role, text, tools = [], error = false) {
+  const el = document.createElement('div');
+  el.className = 'msg ' + role + (error ? ' err' : '');
+  fill(el, text, tools);
+  $('#chat').appendChild(el);
+  $('#chat').scrollTop = $('#chat').scrollHeight;
+  $('#empty').classList.add('hidden');
+  return el;
+}
+function fill(el, text, tools = []) {
+  el.textContent = text;
+  for (const t of tools) {
+    const c = document.createElement('span');
+    c.className = 'chip' + (t.ok ? '' : ' bad');
+    c.textContent = (t.ok ? '✓ ' : '✗ ') + t.name;
+    el.appendChild(c);
+  }
+  $('#chat').scrollTop = $('#chat').scrollHeight;
+}
+function save(role, text) {
+  hist.push({ role, text }); hist = hist.slice(-60);
+  localStorage.setItem('hist', JSON.stringify(hist));
+}
+function speak(text) {
+  if (!tts || !('speechSynthesis' in window) || !text) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text); u.lang = LANG; speechSynthesis.speak(u);
+}
+async function send() {
+  const t = $('#input').value.trim();
+  if (!t || busy) return;
+  $('#input').value = ''; busy = true;
+  add('user', t); save('user', t);
+  const w = add('bot', 'Pensando…');
+  try {
+    const r = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ message: t }),
+    });
+    if (r.status === 401) return logout();
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'Error desconocido');
+    fill(w, j.reply, j.tools); save('bot', j.reply); speak(j.reply);
+  } catch (e) {
+    w.classList.add('err'); fill(w, e.message === 'Failed to fetch' ? 'Sin conexión con la nube. Revisa tu internet.' : e.message);
+  } finally { busy = false; }
+}
+$('#send').onclick = send;
+$('#input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
+document.querySelectorAll('#empty [data-s]').forEach((b) => b.onclick = () => { $('#input').value = b.dataset.s; send(); });
+
+// ---------- voz ----------
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null;
+$('#mic').onclick = () => {
+  if (!SR) return add('bot', 'Este navegador no permite dictado por voz. Prueba con Chrome o Safari, o escribe tu orden.', [], true);
+  if (rec) { rec.stop(); return; }
+  speechSynthesis.cancel();
+  rec = new SR(); rec.lang = LANG; rec.interimResults = true;
+  rec.onstart = () => $('#mic').classList.add('on');
+  rec.onresult = (e) => {
+    $('#input').value = [...e.results].map((r) => r[0].transcript).join('');
+    if (e.results[e.results.length - 1].isFinal) send();
+  };
+  rec.onerror = (e) => { if (e.error === 'not-allowed') add('bot', 'Permite el acceso al micrófono en el navegador y vuelve a intentarlo.', [], true); };
+  rec.onend = () => { $('#mic').classList.remove('on'); rec = null; };
+  rec.start();
+};
+$('#ttsBtn').onclick = () => {
+  tts = !tts; localStorage.setItem('tts', tts ? '1' : '0');
+  $('#ttsBtn').textContent = 'Voz: ' + (tts ? 'sí' : 'no'); $('#ttsBtn').setAttribute('aria-pressed', tts);
+  if (!tts) speechSynthesis.cancel();
+};
+$('#ttsBtn').textContent = 'Voz: ' + (tts ? 'sí' : 'no'); $('#ttsBtn').setAttribute('aria-pressed', tts);
+
+// ---------- estado en vivo ----------
+function setStatus(m) {
+  const pill = $('#status');
+  if (!m) { pill.classList.remove('live'); $('#statusText').textContent = 'Sin conexión con la nube'; $('#stats').textContent = ''; return; }
+  pill.classList.toggle('live', m.bridge);
+  $('#statusText').textContent = m.bridge ? 'Puente local conectado' + (m.node ? ' · ' + m.node.name : '') : 'Puente local desconectado';
+  $('#stats').textContent = m.bridge && m.stats ? `CPU ${Math.round(m.stats.cpu)}% · RAM ${Math.round(m.stats.ram)}%` : '';
+}
+function connectWS() {
+  if (!token) return;
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/client');
+  ws.onopen = () => { retry = 1000; ws.send(JSON.stringify({ type: 'auth', token })); };
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.type === 'status') setStatus(m);
+    else if (m.type === 'chat') { add(m.role, m.text, m.tools || []); save(m.role, m.text); if (m.role === 'bot') speak(m.text); }
+    else if (m.type === 'auth_error') logout();
+  };
+  ws.onclose = () => { setStatus(null); if (token) setTimeout(connectWS, (retry = Math.min(retry * 2, 15000))); };
+}
+
+// ---------- sesión ----------
+function logout() {
+  token = null; localStorage.removeItem('tk'); if (ws) ws.close();
+  $('#login').classList.remove('hidden'); $('#login').classList.add('flex'); $('#pw').focus();
+}
+async function login() {
+  $('#loginErr').textContent = '';
+  try {
+    const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: $('#pw').value }) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'No se pudo entrar');
+    token = j.token; localStorage.setItem('tk', token); $('#pw').value = '';
+    $('#login').classList.add('hidden'); $('#login').classList.remove('flex');
+    start();
+  } catch (e) { $('#loginErr').textContent = e.message; }
+}
+$('#loginBtn').onclick = login;
+$('#pw').addEventListener('keydown', (e) => { if (e.key === 'Enter') login(); });
+
+function start() {
+  $('#chat').innerHTML = '';
+  hist.forEach((h) => add(h.role, h.text));
+  if (!hist.length) $('#empty').classList.remove('hidden');
+  connectWS();
+}
+if (token) start(); else logout();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+</script>
+</body>
+</html>
