@@ -10,7 +10,7 @@ const { WebSocketServer } = require('ws');
 const {
   PORT = 3000,
   GEMINI_API_KEY,
-  GEMINI_MODEL = 'gemini-2.5-flash',
+  GEMINI_MODEL = 'gemini-3.5-flash-lite',
   API_KEY,          // secreto compartido con el Local Bridge
   JWT_SECRET,       // firma de los tokens de sesión
   ADMIN_PASSWORD,   // contraseña con la que entras desde el móvil/laptop
@@ -341,6 +341,8 @@ wssClient.on('connection', (ws) => {
   });
   ws.on('close', () => clearTimeout(timer));
 });
+
+
 
 // Latido: elimina conexiones muertas (el agente se reconecta solo).
 setInterval(() => {
