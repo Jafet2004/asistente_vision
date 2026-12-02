@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Local Bridge: se conecta (saliente) al Cloud Brain por WebSocket y ejecuta herramientas en la red local."""
+import unicodedata
 import asyncio
 import atexit
 import ipaddress
@@ -77,10 +78,36 @@ def first_ok(cmds):
     raise RuntimeError(f"Ningún comando funcionó: {last}")
 
 
+
 def http(method, url, data=None, headers=None, timeout=5):
-    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.status, r.read().decode("utf-8", "ignore")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers=headers or {}
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8", "ignore")
+
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "ignore")[:250]
+        raise RuntimeError(
+            f"El dispositivo rechazó la solicitud. "
+            f"HTTP {e.code}: {body or e.reason}"
+        ) from None
+
+    except urllib.error.URLError as e:
+        raise RuntimeError(
+            f"No se pudo conectar con el dispositivo: {e.reason}"
+        ) from None
+
+    except socket.timeout:
+        raise RuntimeError(
+            "El dispositivo no respondió dentro del tiempo esperado."
+        ) from None
+
 
 
 # ------------------------------------------------------------------ red local
@@ -238,21 +265,82 @@ ROKU_KEYS = {"encender": "PowerOn", "apagar": "PowerOff", "volumen_subir": "Volu
              "silenciar": "VolumeMute", "pausar": "Play", "reproducir": "Play", "inicio": "Home", "atras": "Back"}
 
 
+
+def normalize_text(value):
+    value = unicodedata.normalize("NFD", str(value).lower())
+    value = "".join(c for c in value if unicodedata.category(c) != "Mn")
+    return " ".join(re.findall(r"[a-z0-9.]+", value))
+
+
 def resolve_device(query):
-    q = str(query).strip().lower()
-    for alias, d in load_config().get("devices", {}).items():
-        if q in (alias.lower(), str(d.get("ip", "")).lower()):
-            return {"type": "roku", **d, "alias": alias}
+    q = normalize_text(query)
+    q_words = set(q.split())
+
+    config = load_config()
+    devices = config.get("devices", {})
+
+    # Primero buscamos los dispositivos configurados y sus alias.
+    for alias, d in devices.items():
+        candidates = [
+            alias,
+            d.get("name", ""),
+            d.get("ip", ""),
+            *d.get("aliases", [])
+        ]
+
+        for candidate in candidates:
+            candidate = normalize_text(candidate)
+            words = set(candidate.split())
+
+            if not words:
+                continue
+
+            if candidate == q or candidate in q or words.issubset(q_words):
+                return {
+                    **d,
+                    "type": d.get("type", "roku"),
+                    "alias": alias
+                }
+
+    # Permite indicar directamente una IP.
     if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", q):
         return {"type": "roku", "ip": q, "alias": q}
+
+    # Buscar televisores Roku detectados automáticamente.
     rokus = find_rokus()
-    for r in rokus:
-        if q and r["name"] and q in r["name"].lower():
-            return {"type": "roku", "ip": r["ip"], "alias": r["name"]}
+
+    matches = []
+    for roku in rokus:
+        name = normalize_text(roku.get("name") or "")
+        if name and (name in q or set(name.split()).issubset(q_words)):
+            matches.append(roku)
+
+    if len(matches) == 1:
+        r = matches[0]
+        return {
+            "type": "roku",
+            "ip": r["ip"],
+            "alias": r["name"] or r["ip"]
+        }
+
     if len(rokus) == 1:
-        return {"type": "roku", "ip": rokus[0]["ip"], "alias": rokus[0]["name"] or rokus[0]["ip"]}
-    raise ValueError(f"No encuentro el dispositivo '{query}'. Rokus detectadas: {rokus or 'ninguna'}. "
-                     "Añádelo a config.json o usa su IP.")
+        r = rokus[0]
+        return {
+            "type": "roku",
+            "ip": r["ip"],
+            "alias": r["name"] or r["ip"]
+        }
+
+    if len(rokus) > 1:
+        raise ValueError(
+            f"Encontré varios Roku y no pude identificar cuál necesitas: {rokus}. "
+            "Utiliza el nombre configurado o la dirección IP."
+        )
+
+    raise ValueError(
+        f"No encuentro el dispositivo '{query}'. "
+        "Comprueba que esté conectado a la misma red."
+    )
 
 
 def http_device(dev, accion):
@@ -278,14 +366,7 @@ def tv_control(a):
             wake_on_lan(dev["mac"])
             woke = True
         n = min(int(valor), 20) if valor.isdigit() and accion.startswith("volumen") else 1
-        try:
-            for i in range(n):
-                http("POST", roku_url(ip, f"/keypress/{ROKU_KEYS[accion]}"), b"")
-                if n > 1 and i < n - 1:
-                    time.sleep(0.1)
-        except OSError:
-            if not woke:
-                raise
+        
         return {"dispositivo": dev["alias"], "accion": accion, "repeticiones": n, "wol": woke}
     if accion == "abrir_app":
         _, xml = http("GET", roku_url(ip, "/query/apps"))

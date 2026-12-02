@@ -174,6 +174,33 @@ function auth(req, res, next) {
   }
 }
 
+
+function getManaguaTime() {
+  const now = new Date();
+
+  const hora = new Intl.DateTimeFormat("es-NI", {
+    timeZone: "America/Managua",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true
+  }).format(now);
+
+  const fecha = new Intl.DateTimeFormat("es-NI", {
+    timeZone: "America/Managua",
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric"
+  }).format(now);
+
+  return `En Managua, Nicaragua, son las ${hora} del ${fecha}.`;
+}
+
+function isTimeQuestion(text) {
+  return /\b(?:qué|que)\s+hora\s+(?:es|son|tienes|tenemos)\b|\bhora actual\b/i.test(text);
+}
+
+
 async function runChat(sub, text) {
   const contents = sessions.get(sub) || [];
   const base = contents.length;
