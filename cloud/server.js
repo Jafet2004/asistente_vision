@@ -15,6 +15,7 @@ const {
   JWT_SECRET,       // firma de los tokens de sesión
   ADMIN_PASSWORD,   // contraseña con la que entras desde el móvil/laptop
   ASSISTANT_LANG = 'español',
+  ASSISTANT_TZ = 'America/Managua',
 } = process.env;
 
 for (const [k, v] of Object.entries({ GEMINI_API_KEY, API_KEY, JWT_SECRET, ADMIN_PASSWORD })) {
@@ -28,6 +29,28 @@ const verify = (t) => jwt.verify(String(t), JWT_SECRET, { algorithms: ['HS256'] 
 // ---------- Herramientas expuestas al LLM ----------
 const TOOLS = [{
   functionDeclarations: [
+    {
+      name: 'buscar_web',
+      description: 'Busca en internet información actual (noticias, deportes, precios, datos recientes o que no conoces con certeza) y devuelve un resumen.',
+      parameters: { type: 'object', properties: { consulta: { type: 'string', description: 'Qué buscar.' } }, required: ['consulta'] },
+    },
+    {
+      name: 'clima',
+      description: 'Clima actual y pronóstico de hoy y mañana en una ciudad.',
+      parameters: { type: 'object', properties: { ciudad: { type: 'string', description: 'Ciudad, por ejemplo "Managua".' } }, required: ['ciudad'] },
+    },
+    {
+      name: 'temporizador',
+      description: 'Programa un temporizador o recordatorio que avisa por voz y en pantalla cuando termina.',
+      parameters: {
+        type: 'object',
+        properties: {
+          segundos: { type: 'number', description: 'Duración en segundos.' },
+          etiqueta: { type: 'string', description: 'Para qué es, por ejemplo "la pasta".' },
+        },
+        required: ['segundos'],
+      },
+    },
     {
       name: 'escanear_red_wifi',
       description: 'Lista las IPs, MAC y nombres de los dispositivos activos en la red Wi-Fi local (incluye TVs Roku detectadas por SSDP).',
@@ -72,13 +95,19 @@ const TOOLS = [{
 }];
 const KNOWN = new Set(TOOLS[0].functionDeclarations.map((f) => f.name));
 
+const nowText = () => new Intl.DateTimeFormat('es', { timeZone: ASSISTANT_TZ, dateStyle: 'full', timeStyle: 'short' }).format(new Date());
+
 const systemPrompt = (online) =>
-  `Eres un asistente doméstico por voz. Responde en ${ASSISTANT_LANG}, breve y natural (máximo 3 frases), sin markdown ni listas, porque tus respuestas se leen en voz alta. ` +
-  `Usa las herramientas cuando el usuario pida algo sobre la red local, la TV o el ordenador. ` +
-  `Antes de apagar o suspender el ordenador pide confirmación explícita. Si una herramienta devuelve un error, explícalo con claridad. ` +
+  `Eres Visión, un asistente de voz personal parecido a Alexa. Hablas en ${ASSISTANT_LANG}, con tono cercano y directo. ` +
+  `Fecha y hora actuales (${ASSISTANT_TZ}): ${nowText()}. ` +
+  `Tus respuestas se leen en voz alta: máximo 3 frases, sin markdown, sin listas y sin emojis. ` +
+  `Puedes conversar y responder cualquier pregunta general, hacer cuentas, traducir, redactar y explicar. ` +
+  `Usa buscar_web para noticias, datos recientes o cosas que no sepas con certeza, clima para el tiempo y temporizador para avisos. ` +
+  `Si la laptop está conectada también tienes escanear_red_wifi, controlar_tv_red, ejecutar_comando_pc y estado_sistema. ` +
+  `Antes de apagar o suspender el ordenador pide confirmación explícita. Si una herramienta falla, explícalo con claridad. ` +
   (online
-    ? 'El puente local está CONECTADO.'
-    : 'El puente local está DESCONECTADO: ahora mismo no puedes controlar dispositivos ni el ordenador. Si el usuario lo pide, dile que el puente local no está disponible y que revise que el agente esté en marcha y con internet. Para cualquier otra consulta responde con normalidad.');
+    ? 'La laptop está conectada: puedes controlar el PC y la red local.'
+    : 'La laptop no está conectada ahora: no uses las herramientas del equipo local. Si te piden controlar el PC, la TV o la red, di brevemente que necesitas la app Visión abierta en la laptop. Para todo lo demás responde con normalidad.');
 
 // ---------- Estado del puente local ----------
 const bridge = { ws: null, info: null, since: null, stats: null, pending: new Map() };
@@ -108,6 +137,88 @@ function callBridge(name, args, timeoutMs = 45000) {
   });
 }
 
+// ---------- Herramientas que corren en la nube (no necesitan la laptop) ----------
+const WMO = {
+  0: 'despejado', 1: 'mayormente despejado', 2: 'parcialmente nublado', 3: 'nublado', 45: 'niebla', 48: 'niebla con escarcha',
+  51: 'llovizna ligera', 53: 'llovizna', 55: 'llovizna intensa', 61: 'lluvia ligera', 63: 'lluvia', 65: 'lluvia fuerte',
+  71: 'nieve ligera', 73: 'nieve', 75: 'nieve fuerte', 80: 'chubascos ligeros', 81: 'chubascos', 82: 'chubascos fuertes',
+  95: 'tormenta', 96: 'tormenta con granizo', 99: 'tormenta fuerte con granizo',
+};
+const timers = new Map();
+let timerSeq = 0;
+
+function broadcastAlert(text) {
+  const s = JSON.stringify({ type: 'alert', text });
+  for (const c of wssClient.clients) if (c.authed && c.readyState === 1) c.send(s);
+}
+function notifyAll(text) {
+  broadcastAlert(text);
+  if (bridgeOnline()) { try { bridge.ws.send(JSON.stringify({ type: 'notify', text })); } catch { /* sin puente */ } }
+}
+
+const CLOUD_TOOLS = {
+  async buscar_web({ consulta }) {
+    const q = String(consulta || '').trim().slice(0, 300);
+    if (!q) throw new Error('consulta vacía');
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: `Responde en ${ASSISTANT_LANG}, con datos concretos y actuales, en menos de 120 palabras. Fecha actual: ${nowText()}.` }] },
+        contents: [{ role: 'user', parts: [{ text: q }] }],
+        tools: [{ google_search: {} }],
+      }),
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!r.ok) throw new Error(`la búsqueda falló (${r.status})`);
+    const d = await r.json();
+    const c = d.candidates && d.candidates[0];
+    const text = ((c && c.content && c.content.parts) || []).map((p) => p.text || '').join('').trim();
+    const fuentes = ((c && c.groundingMetadata && c.groundingMetadata.groundingChunks) || [])
+      .map((g) => g.web && g.web.title).filter(Boolean).slice(0, 3);
+    return { respuesta: text.slice(0, 1500) || 'Sin resultados', fuentes };
+  },
+
+  async clima({ ciudad }) {
+    const name = String(ciudad || '').trim().slice(0, 80);
+    if (!name) throw new Error('falta la ciudad');
+    const g = await (await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=1&language=es`,
+      { signal: AbortSignal.timeout(8000) })).json();
+    const p = g.results && g.results[0];
+    if (!p) throw new Error(`no encontré la ciudad "${name}"`);
+    const w = await (await fetch(
+      `https://api.open-meteo.com/v1/forecast?latitude=${p.latitude}&longitude=${p.longitude}` +
+      '&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m' +
+      '&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=2',
+      { signal: AbortSignal.timeout(8000) })).json();
+    const c = w.current, d = w.daily;
+    return {
+      lugar: `${p.name}${p.country ? ', ' + p.country : ''}`,
+      ahora: { temperatura_c: c.temperature_2m, sensacion_c: c.apparent_temperature, humedad_pct: c.relative_humidity_2m, viento_kmh: c.wind_speed_10m, estado: WMO[c.weather_code] || 'variable' },
+      hoy: { max_c: d.temperature_2m_max[0], min_c: d.temperature_2m_min[0], prob_lluvia_pct: d.precipitation_probability_max[0] },
+      manana: { max_c: d.temperature_2m_max[1], min_c: d.temperature_2m_min[1], prob_lluvia_pct: d.precipitation_probability_max[1] },
+    };
+  },
+
+  async temporizador({ segundos, etiqueta }) {
+    const s = Math.round(Number(segundos));
+    if (!Number.isFinite(s) || s < 1 || s > 86400) throw new Error('segundos debe estar entre 1 y 86400');
+    if (timers.size >= 20) throw new Error('demasiados temporizadores activos');
+    const id = ++timerSeq;
+    const label = String(etiqueta || '').trim().slice(0, 80);
+    timers.set(id, setTimeout(() => {
+      timers.delete(id);
+      notifyAll(label ? `Tu temporizador de ${label} terminó.` : 'Tu temporizador terminó.');
+    }, s * 1000));
+    return { id, suena_en_segundos: s, etiqueta: label || null, nota: 'Se pierde si el servidor se reinicia o se duerme.' };
+  },
+};
+
+async function runCloudTool(name, args) {
+  try { return { ok: true, data: await CLOUD_TOOLS[name](args || {}) }; }
+  catch (e) { return { ok: false, error: String(e.message || e).slice(0, 200) }; }
+}
+
 // ---------- Gemini ----------
 async function gemini(contents, online) {
   const r = await fetch(
@@ -119,7 +230,6 @@ async function gemini(contents, online) {
         systemInstruction: { parts: [{ text: systemPrompt(online) }] },
         contents,
         tools: TOOLS,
-        generationConfig: { temperature: 0.4 },
       }),
       signal: AbortSignal.timeout(45000),
     },
@@ -179,21 +289,21 @@ function getManaguaTime() {
   const now = new Date();
 
   const hora = new Intl.DateTimeFormat("es-NI", {
-    timeZone: "America/Managua",
+    timeZone: ASSISTANT_TZ,
     hour: "numeric",
     minute: "2-digit",
     hour12: true
   }).format(now);
 
   const fecha = new Intl.DateTimeFormat("es-NI", {
-    timeZone: "America/Managua",
+    timeZone: ASSISTANT_TZ,
     weekday: "long",
     day: "numeric",
     month: "long",
     year: "numeric"
   }).format(now);
 
-  return `En Managua, Nicaragua, son las ${hora} del ${fecha}.`;
+  return `${ASSISTANT_TZ === 'America/Managua' ? 'En Managua, Nicaragua, son' : 'Son'} las ${hora} del ${fecha}.`;
 }
 
 function isTimeQuestion(text) {
@@ -202,6 +312,7 @@ function isTimeQuestion(text) {
 
 
 async function runChat(sub, text) {
+  if (isTimeQuestion(text)) return { reply: getManaguaTime(), tools: [], bridge: bridgeOnline() };
   const contents = sessions.get(sub) || [];
   const base = contents.length;
   contents.push({ role: 'user', parts: [{ text }] });
@@ -223,7 +334,8 @@ async function runChat(sub, text) {
 
       const responses = await Promise.all(calls.map(async (p) => {
         const { name, args = {} } = p.functionCall;
-        const r = KNOWN.has(name) ? await callBridge(name, args) : { ok: false, error: 'herramienta_desconocida' };
+        const r = CLOUD_TOOLS[name] ? await runCloudTool(name, args)
+          : KNOWN.has(name) ? await callBridge(name, args) : { ok: false, error: 'herramienta_desconocida' };
         toolsUsed.push({ name, args, ok: !!r.ok });
         return { functionResponse: { name, response: r.ok ? { result: r.data } : { error: r.error } } };
       }));
@@ -245,7 +357,7 @@ app.post('/api/chat', auth, async (req, res) => {
     res.json(await runChat(req.user.sub, text));
   } catch (e) {
     console.error('chat error:', e.message);
-    res.status(502).json({ error: 'El cerebro en la nube no pudo responder. Inténtalo de nuevo.' });
+    res.status(502).json({ error: 'El cerebro no pudo responder: ' + String(e.message).slice(0, 200) });
   }
 });
 
@@ -269,7 +381,7 @@ app.post('/api/voice', async (req, res) => {
     res.json(r);
   } catch (e) {
     console.error('voice error:', e.message);
-    res.status(502).json({ error: 'El cerebro en la nube no pudo responder.' });
+    res.status(502).json({ error: 'El cerebro no pudo responder: ' + String(e.message).slice(0, 200) });
   }
 });
 
@@ -280,13 +392,13 @@ function broadcastChat(role, text, tools = []) {
 
 // ---------- PWA: manifest, service worker e icono ----------
 app.get('/manifest.webmanifest', (_, res) => res.type('application/manifest+json').json({
-  name: 'Asistente de casa', short_name: 'Asistente', start_url: '/', display: 'standalone',
-  background_color: '#e6ecee', theme_color: '#12303b', lang: 'es',
+  name: 'Visión', short_name: 'Visión', start_url: '/', display: 'standalone',
+  background_color: '#08130f', theme_color: '#08130f', lang: 'es',
   icons: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' }],
 }));
 app.get('/icon.svg', (_, res) => res.type('image/svg+xml').send(
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" fill="#12303b"/>' +
-  '<circle cx="256" cy="256" r="120" fill="none" stroke="#e8912d" stroke-width="32"/><circle cx="256" cy="256" r="44" fill="#e6ecee"/></svg>'));
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" fill="#08130f"/>' +
+  '<circle cx="256" cy="256" r="120" fill="none" stroke="#d6ae42" stroke-width="32"/><circle cx="256" cy="256" r="44" fill="#edf4ed"/></svg>'));
 const SW = `const C='asistente-v1';
 self.addEventListener('install',()=>self.skipWaiting());
 self.addEventListener('activate',e=>e.waitUntil(clients.claim()));
